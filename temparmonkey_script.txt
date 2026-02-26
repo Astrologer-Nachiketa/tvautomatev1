@@ -1,0 +1,677 @@
+// ==UserScript==
+// @name         TradingView dual AutoTrade v15.1
+// @namespace    http://tampermonkey.net/
+// @version      15.0
+// @description  Dual Symbol LTP + Signal→Symbol Mapping + Auto-Trade Safety Guards
+// @author       You
+// @match        https://*.tradingview.com/*
+// @grant        GM_xmlhttpRequest
+// @connect      api.telegram.org
+// @connect      web.flattrade.in
+// @connect      piconnect.flattrade.in
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const BOT_TOKEN  = '5511964084:AAHV7mNKO35XLcNcEpnt4Pm_bfWF7yNag4k';
+    const OVERLAY_ID = 'zsmon-v13';
+    const FT_PI_API  = 'https://piconnect.flattrade.in/PiConnectTP';
+    const FT_WEB_API = 'https://web.flattrade.in/NorenWClientWeb';
+    const FT_WS_URL  = 'wss://piconnect.flattrade.in/PiConnectWSTp/';
+
+    const LS = {
+        CHATID:'zs_chat_id_v6',TGON:'zs_tg_on_v6',TOKEN:'zs_ft_token_v1',UID:'zs_ft_uid_v1',
+        EXCH:'zs_ft_exch_v1',QTY:'zs_ft_qty_v1',TRADE_MODE:'zs_trade_mode_v1',EXEC_MODE:'zs_exec_mode_v1',
+        LAST_ORDER:'zs_last_order_v1',SYM1:'zs_sym1_v1',SYM1_EXCH:'zs_sym1_exch_v1',SYM1_QTY:'zs_sym1_qty_v1',
+        SYM2:'zs_sym2_v1',SYM2_EXCH:'zs_sym2_exch_v1',SYM2_QTY:'zs_sym2_qty_v1',
+        SIG_MAP:'zs_sig_map_v1',LAST_ORD1:'zs_last_ord1_v1',LAST_ORD2:'zs_last_ord2_v1',
+    };
+
+    function lsGet(k,def){try{const v=localStorage.getItem(k);return v!==null?v:def;}catch(e){return def;}}
+    function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
+    function lsGetJSON(k,def){try{const v=localStorage.getItem(k);return v?JSON.parse(v):def;}catch(e){return def;}}
+    function lsSetJSON(k,v){lsSet(k,JSON.stringify(v));}
+
+    // Canvas patch
+    const labelMap={};
+    const RING_SZ=3000;
+    const ring=new Array(RING_SZ).fill(null).map(()=>({t:'',x:0,y:0,ms:0}));
+    let rHead=0;
+    const KNOWN_LABELS=new Set(['Z-SCORE STATUS','Entry Price','Live PnL','Wait State','Entry Logged','Side','Entry','Exit','Points','PnL']);
+    (function patchCanvas(){
+        const P=CanvasRenderingContext2D.prototype,oF=P.fillText,oS=P.strokeText;
+        function w(raw,x,y){if(raw==null)return;const t=String(raw).trim();if(!t)return;const ms=Date.now(),rx=Math.round(x),ry=Math.round(y);ring[rHead]={t,x:rx,y:ry,ms};rHead=(rHead+1)%RING_SZ;if(KNOWN_LABELS.has(t)){if(!labelMap[t])labelMap[t]={y:ry,x:rx};else{labelMap[t].y=ry;labelMap[t].x=rx;}}}
+        P.fillText=function(t,x,y,...r){w(t,x,y);return oF.call(this,t,x,y,...r);};
+        P.strokeText=function(t,x,y,...r){w(t,x,y);return oS.call(this,t,x,y,...r);};
+    })();
+
+    function parse(){
+        const result={status:null,entry:null,pnl:null,wait:null,logged:null};
+        const cutoff=Date.now()-5000,allAtY={};
+        for(let i=1;i<=RING_SZ;i++){const s=ring[(rHead-i+RING_SZ)%RING_SZ];if(!s||!s.t||s.ms<cutoff)continue;(allAtY[s.y]||(allAtY[s.y]=[])).push(s);}
+        const L2F={'Z-SCORE STATUS':'status','Entry Price':'entry','Live PnL':'pnl','Wait State':'wait','Entry Logged':'logged'};
+        const V={status:v=>/^(LONG|SHORT|FLAT|-)$/.test(v),entry:v=>/^[\d.]+$/.test(v),pnl:v=>/^-?[\d.]+$/.test(v),wait:v=>v.length>1,logged:v=>/^\d+$/.test(v)};
+        for(const[label,field]of Object.entries(L2F)){const lm=labelMap[label];if(!lm)continue;const rows=allAtY[lm.y];if(!rows||!rows.length)continue;let best=null;for(const e of rows){if(e.t===label||KNOWN_LABELS.has(e.t))continue;if(!V[field](e.t))continue;if(Math.abs(e.x-lm.x)<3)continue;if(!best||e.ms>best.ms)best=e;}if(best)result[field]=best.t;}
+        return result;
+    }
+
+    const S={status:'—',entry:'—',pnl:'—',wait:'—',logged:'—',_pStatus:'__INIT__',_pWait:'__INIT__'};
+    let ftToken=lsGet(LS.TOKEN,'');
+    let ftUid=lsGet(LS.UID,'');
+    let tradeMode=lsGet(LS.TRADE_MODE,'Manual');
+    let execMode=lsGet(LS.EXEC_MODE,'Paper');
+
+    const SYM=[
+        {id:1,exch:lsGet(LS.SYM1_EXCH,'NFO'),tsym:lsGet(LS.SYM1,''),qty:lsGet(LS.SYM1_QTY,'1'),ltp:null,prevLtp:null,scripToken:null,scripTokenFor:''},
+        {id:2,exch:lsGet(LS.SYM2_EXCH,'NFO'),tsym:lsGet(LS.SYM2,''),qty:lsGet(LS.SYM2_QTY,'1'),ltp:null,prevLtp:null,scripToken:null,scripTokenFor:''},
+    ];
+
+    const DEFAULT_SIG_MAP={sym1:{long_entry:'B',long_exit:'S',short_entry:'SKIP',short_exit:'SKIP'},sym2:{long_entry:'SKIP',long_exit:'SKIP',short_entry:'B',short_exit:'S'}};
+    let sigMap=lsGetJSON(LS.SIG_MAP,DEFAULT_SIG_MAP);
+    const lastOrders=[lsGetJSON(LS.LAST_ORD1,{status:'FLAT',trantype:null}),lsGetJSON(LS.LAST_ORD2,{status:'FLAT',trantype:null})];
+
+    let wsConnected=false,ftWs=null,wsReconnTimer=null,subscribedKeys=new Set();
+    let chatId=lsGet(LS.CHATID,'');
+    let tgOn=lsGet(LS.TGON,'true')!=='false';
+    const sentAt={};
+
+    function tgSend(text){if(!tgOn||!chatId.trim())return;const key=text.slice(0,60),now=Date.now();if(sentAt[key]&&now-sentAt[key]<20000)return;sentAt[key]=now;GM_xmlhttpRequest({method:'POST',url:`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`,headers:{'Content-Type':'application/json'},data:JSON.stringify({chat_id:chatId.trim(),text,parse_mode:'HTML'}),onload:r=>setTgBadge(r.status===200?'ok':'err'),onerror:()=>setTgBadge('err')});}
+    function tgMsg(em,title,body){return `${em} <b>${title}</b>\n${body}\n⏰ ${new Date().toLocaleTimeString('en-IN',{hour12:false})} IST`;}
+
+    function updateWsStatus(connected,title){wsConnected=connected;const el=document.getElementById('zsm-ws-status');if(!el)return;el.textContent=connected?'WS ●':'WS ○';el.style.color=connected?'#00ffa0':'rgba(255,100,100,0.5)';el.title=title||'';}
+
+    function updateLtpDisplay(symIdx,ltp){if(!ltp)return;const sym=SYM[symIdx];const el=document.getElementById(`zsm-ltp-val-${symIdx+1}`);if(el){const num=parseFloat(ltp),prev=parseFloat(sym.prevLtp||0);el.style.color='';el.textContent=ltp;el.classList.remove('ltp-up','ltp-down','ltp-flash');void el.offsetWidth;if(sym.prevLtp!==null){el.classList.add(num>=prev?'ltp-up':'ltp-down','ltp-flash');setTimeout(()=>el.classList.remove('ltp-flash'),200);}sym.prevLtp=ltp;}sym.ltp=ltp;}
+
+    function setSymStatus(symIdx,msg,cls){const el=document.getElementById(`zsm-sym${symIdx+1}-status`);if(el){el.textContent=msg;el.className='zsm-tok-row '+(cls||'');}}
+
+    function lookupAndSubscribe(symIdx){
+        const sym=SYM[symIdx];if(!ftToken||!ftUid||!sym.tsym)return;
+        const doSubscribe=(token)=>{if(!ftWs||ftWs.readyState!==WebSocket.OPEN)return;const key=`${sym.exch}|${token}`;if(subscribedKeys.has(key))return;subscribedKeys.add(key);ftWs.send(JSON.stringify({t:'t',k:key}));setSymStatus(symIdx,'waiting…','tok-loading');};
+        if(sym.scripToken&&sym.scripTokenFor===`${sym.exch}|${sym.tsym}`){doSubscribe(sym.scripToken);return;}
+        setSymStatus(symIdx,'looking up…','tok-loading');
+        const jData=`{"uid":"${ftUid}","stext":"${sym.tsym}","exch":"${sym.exch}"}`;
+        GM_xmlhttpRequest({method:'POST',url:`${FT_PI_API}/SearchScrip`,headers:{'Content-Type':'application/x-www-form-urlencoded'},data:`jData=${jData}&jKey=${ftToken}`,onload:r=>{try{const res=JSON.parse(r.responseText);if(res.stat==='Ok'&&res.values&&res.values.length){const match=res.values.find(v=>v.tsym===sym.tsym)||res.values[0];sym.scripToken=match.token;sym.scripTokenFor=`${sym.exch}|${sym.tsym}`;setSymStatus(symIdx,`token: ${sym.scripToken} ✓`,'tok-ok');doSubscribe(sym.scripToken);}else{setSymStatus(symIdx,`not found: ${res.emsg||res.stat||'?'}`,'tok-err');doSubscribe(sym.tsym);}}catch(e){setSymStatus(symIdx,'lookup error','tok-err');doSubscribe(sym.tsym);}},onerror:()=>{setSymStatus(symIdx,'api error – trying direct','tok-loading');doSubscribe(sym.tsym);}});
+    }
+
+    function subscribeAll(){if(!ftWs||ftWs.readyState!==WebSocket.OPEN)return;SYM.forEach((s,i)=>{if(s.tsym)lookupAndSubscribe(i);});}
+
+    function connectWs(){
+        if(!ftToken||!ftUid)return;if(ftWs&&(ftWs.readyState===WebSocket.OPEN||ftWs.readyState===WebSocket.CONNECTING))return;
+        if(wsReconnTimer){clearTimeout(wsReconnTimer);wsReconnTimer=null;}
+        updateWsStatus(false,'connecting…');
+        try{
+            ftWs=new WebSocket(FT_WS_URL);
+            ftWs.onopen=()=>{ftWs.send(JSON.stringify({t:'c',uid:ftUid,actid:ftUid,susertoken:ftToken}));};
+            ftWs.onmessage=(event)=>{try{const data=JSON.parse(event.data);if(data.t==='ck'){if(data.s==='OK'){updateWsStatus(true,'connected');subscribedKeys.clear();subscribeAll();}else{updateWsStatus(false,'auth failed: '+(data.s||'?'));}}else if(data.t==='tk'||data.t==='tf'){const incoming=data.e&&data.tk?`${data.e}|${data.tk}`:null;SYM.forEach((sym,i)=>{const tok=sym.scripToken||sym.tsym;const myKey=`${sym.exch}|${tok}`;if(incoming===myKey||(data.tk&&(data.tk===sym.scripToken||data.tk===sym.tsym))){const lp=data.lp||data.c||data.h||data.l;if(lp)updateLtpDisplay(i,lp);else if(data.t==='tk')setSymStatus(i,'subscribed, mkt closed?','tok-loading');}});}}catch(e){console.warn('[WS]',e);}};
+            ftWs.onerror=()=>updateWsStatus(false,'ws error');
+            ftWs.onclose=()=>{ftWs=null;subscribedKeys.clear();updateWsStatus(false,'closed—retrying');if(ftToken&&ftUid)wsReconnTimer=setTimeout(connectWs,5000);};
+        }catch(e){updateWsStatus(false,'ws create failed');}
+    }
+
+    function disconnectWs(){if(wsReconnTimer){clearTimeout(wsReconnTimer);wsReconnTimer=null;}if(ftWs){ftWs.onclose=null;ftWs.close();ftWs=null;}subscribedKeys.clear();updateWsStatus(false,'disconnected');}
+    function reconnectWs(){SYM.forEach(s=>{s.scripToken=null;s.scripTokenFor='';});disconnectWs();if(ftToken&&ftUid&&(SYM[0].tsym||SYM[1].tsym))setTimeout(connectWs,400);}
+
+    function merge(p){
+        let changed=false;
+        if(p.status!==null){let ns=S.status;if(/^(LONG|SHORT|FLAT)$/.test(p.status))ns=p.status;else if(p.status==='-')ns='FLAT';if(ns!==S._pStatus){S._pStatus=ns;S.status=ns;changed=true;if(ns==='LONG')tgSend(tgMsg('🟢','Status → LONG',`Entry: ${p.entry||S.entry}`));if(ns==='SHORT')tgSend(tgMsg('🔴','Status → SHORT',`Entry: ${p.entry||S.entry}`));if(ns==='FLAT')tgSend(tgMsg('⚪','Status → FLAT',`PnL: ${p.pnl||S.pnl}`));flashBig();handleAutoTrade(ns);}}
+        if(p.wait&&p.wait!==S.wait){const pv=S._pWait;S._pWait=p.wait;S.wait=p.wait;changed=true;if(p.wait!==pv){if(p.wait.includes('-3A'))tgSend(tgMsg('📉','Wait: -3A','Watching BUY…'));if(p.wait.includes('+3A'))tgSend(tgMsg('📈','Wait: +3A','Watching SELL…'));}}
+        if(p.pnl!==null&&S.pnl!==p.pnl){S.pnl=p.pnl;changed=true;}
+        if(p.entry&&/^[\d.]+$/.test(p.entry)&&S.entry!==p.entry){S.entry=p.entry;changed=true;}
+        if(p.entry==='-'&&S.entry!=='—'){S.entry='—';changed=true;}
+        if(p.logged&&S.logged!==p.logged){S.logged=p.logged;changed=true;}
+        return changed;
+    }
+
+    function handleAutoTrade(ns){
+        if(tradeMode!=='Auto')return;if(S._pStatus==='__INIT__')return;
+        const actions=getSigActions(ns);
+        actions.forEach(({symIdx,action,note})=>{if(action==='SKIP')return;const sym=SYM[symIdx];const lo=lastOrders[symIdx];if(ns==='FLAT'){if(lo.status==='FLAT')return;fireSym(symIdx,action,`Auto Exit [${note}]`);}else{if(lo.status!=='FLAT'){tgSend(tgMsg('⚠️','Auto Blocked',`${sym.tsym} already ${lo.status} — manual exit needed`));return;}fireSym(symIdx,action,`Auto ${action==='B'?'BUY':'SELL'} [${note}]`);}});
+    }
+
+    function getSigActions(ns){
+        const acts=[];
+        if(ns==='LONG'){const a1=sigMap.sym1.long_entry,a2=sigMap.sym2.long_entry;if(a1!=='SKIP')acts.push({symIdx:0,action:a1,note:'LONG entry'});if(a2!=='SKIP')acts.push({symIdx:1,action:a2,note:'LONG entry'});}
+        else if(ns==='SHORT'){const a1=sigMap.sym1.short_entry,a2=sigMap.sym2.short_entry;if(a1!=='SKIP')acts.push({symIdx:0,action:a1,note:'SHORT entry'});if(a2!=='SKIP')acts.push({symIdx:1,action:a2,note:'SHORT entry'});}
+        else if(ns==='FLAT'){const prev=S._pStatus;if(prev==='LONG'){const a1=sigMap.sym1.long_exit,a2=sigMap.sym2.long_exit;if(a1!=='SKIP')acts.push({symIdx:0,action:a1,note:'LONG exit'});if(a2!=='SKIP')acts.push({symIdx:1,action:a2,note:'LONG exit'});}else if(prev==='SHORT'){const a1=sigMap.sym1.short_exit,a2=sigMap.sym2.short_exit;if(a1!=='SKIP')acts.push({symIdx:0,action:a1,note:'SHORT exit'});if(a2!=='SKIP')acts.push({symIdx:1,action:a2,note:'SHORT exit'});}}
+        return acts;
+    }
+
+    function fireSym(symIdx,trantype,label){
+        const sym=SYM[symIdx];if(!ftToken||!ftUid||!sym.tsym){tgSend(tgMsg('❌','Order Failed',`SYM${symIdx+1}: missing config`));return;}
+        const qty=sym.qty||'1',ltpStr=sym.ltp?`@ ${sym.ltp}`:'';
+        const od=`SYM${symIdx+1}: ${sym.tsym}\nQty: ${qty}\nAction: ${trantype==='B'?'BUY':'SELL'} ${ltpStr}\nExch: ${sym.exch}`;
+        if(execMode==='Paper'){console.log('[PAPER]',label,sym.tsym,trantype,qty);tgSend(tgMsg('📄',`Paper ${label}`,od));lastOrders[symIdx]={status:trantype==='B'?'LONG':'SHORT',trantype};saveLastOrder(symIdx);renderLastOrders();return;}
+        const values={uid:ftUid,actid:ftUid,exch:sym.exch,tsym:sym.tsym,qty,mkt_protection:'1',prc:'0.0',dscqty:'0',prd:'I',trantype,prctyp:'MKT',ret:'DAY',ordersource:'WEB'};
+        GM_xmlhttpRequest({method:'POST',url:`${FT_WEB_API}/PlaceOrder`,headers:{'Content-Type':'application/x-www-form-urlencoded'},data:`jData=${JSON.stringify(values)}&jKey=${ftToken}`,onload:r=>{try{const res=JSON.parse(r.responseText);if(res.stat==='Ok'){lastOrders[symIdx]={status:trantype==='B'?'LONG':'SHORT',trantype,orderNo:res.norenordno||'N/A'};saveLastOrder(symIdx);renderLastOrders();tgSend(tgMsg('✅',`Order OK [${label}]`,`Order: ${res.norenordno||'N/A'}\n${od}`));}else tgSend(tgMsg('❌',`Order Failed [${label}]`,`Stat: ${res.stat||'?'}\n${od}`));}catch(e){tgSend(tgMsg('❌','Order Error',e.message));}},onerror:()=>tgSend(tgMsg('❌','Order Error','Network failure'))});
+    }
+
+    function saveLastOrder(symIdx){lsSetJSON(symIdx===0?LS.LAST_ORD1:LS.LAST_ORD2,lastOrders[symIdx]);}
+
+    // ── CSS ──────────────────────────────────────────────────────
+    const css=document.createElement('style');
+    css.textContent=`
+        @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Rajdhani:wght@600;700&display=swap');
+        #${OVERLAY_ID}{position:fixed;top:170px;left:75px;z-index:99999;width:290px;background:rgba(4,6,12,0.97);border:1px solid rgba(0,255,180,0.22);border-radius:12px;box-shadow:0 0 36px rgba(0,255,180,0.06),0 8px 48px rgba(0,0,0,0.86);font-family:'Rajdhani',sans-serif;color:#c8d8e8;backdrop-filter:blur(18px);overflow:hidden;}
+        #zsm-hdr{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:linear-gradient(90deg,rgba(0,255,180,0.09),transparent);border-bottom:1px solid rgba(0,255,180,0.12);cursor:move;user-select:none;}
+        #zsm-hdr-title{font-size:9.5px;font-weight:700;letter-spacing:2.5px;color:rgba(0,255,180,0.88);text-transform:uppercase;}
+        #zsm-hdr-btns{display:flex;gap:4px;align-items:center;}
+
+        /* always-visible dual mode badges */
+        #zsm-mode-inds{display:flex;gap:3px;align-items:center;margin-right:2px;}
+        .zsm-mode-badge{font-size:6.5px;font-family:'Share Tech Mono',monospace;padding:2px 5px;border-radius:3px;letter-spacing:0.5px;white-space:nowrap;}
+        .zsm-badge-paper{background:rgba(255,180,0,0.15);color:#ffb800;}
+        .zsm-badge-real{background:rgba(255,77,109,0.15);color:#ff4d6d;}
+        .zsm-badge-auto{background:rgba(0,255,160,0.18);color:#00ffa0;}
+        .zsm-badge-manual{background:rgba(255,255,255,0.08);color:rgba(255,255,255,0.35);}
+
+        #zsm-ws-status{font-size:8px;font-family:'Share Tech Mono',monospace;margin-right:4px;cursor:default;}
+        .zsm-btn{background:none;border:1px solid rgba(255,255,255,0.1);color:rgba(255,255,255,0.35);font-size:10px;padding:1px 6px;border-radius:4px;cursor:pointer;font-family:'Share Tech Mono',monospace;transition:all .15s;}
+        .zsm-btn:hover{border-color:rgba(0,255,180,0.45);color:#0fffa0;}
+
+        /* LTP bar */
+        #zsm-ltp-bar{border-bottom:1px solid rgba(0,255,180,0.10);background:rgba(0,255,180,0.03);}
+        .zsm-ltp-row{display:flex;align-items:center;justify-content:space-between;padding:5px 12px;}
+        .zsm-ltp-row+.zsm-ltp-row{border-top:1px solid rgba(255,255,255,0.04);}
+        .zsm-ltp-sym{font-size:9px;color:rgba(255,255,255,0.45);font-family:'Share Tech Mono',monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px;}
+        .zsm-ltp-sym b{color:rgba(0,255,180,0.7);margin-right:4px;font-size:8px;}
+        .zsm-ltp-val{font-family:'Share Tech Mono',monospace;font-size:15px;font-weight:700;color:#00ffa0;letter-spacing:1px;min-width:80px;text-align:right;}
+        .ltp-up{color:#00ffa0!important;}.ltp-down{color:#ff4d6d!important;}
+        @keyframes ltpFlash{0%{transform:scale(1.14)}100%{transform:scale(1)}}
+        .ltp-flash{animation:ltpFlash .18s ease;}
+
+        /* compact status row */
+        #zsm-status-box{display:flex;align-items:center;justify-content:space-between;padding:5px 12px;border-bottom:1px solid rgba(255,255,255,0.05);}
+        #zsm-status-lbl{font-size:6.5px;letter-spacing:1.5px;color:rgba(255,255,255,0.22);text-transform:uppercase;}
+        #zsm-status{font-family:'Share Tech Mono',monospace;font-size:22px;font-weight:700;letter-spacing:4px;line-height:1;transition:color .15s,text-shadow .15s;}
+        .zsm-long{color:#00ffa0;text-shadow:0 0 16px rgba(0,255,160,0.55);}
+        .zsm-short{color:#ff4d6d;text-shadow:0 0 16px rgba(255,77,109,0.55);}
+        .zsm-flat{color:rgba(255,255,255,0.18);}
+        @keyframes zsmFlash{0%{opacity:.05;transform:scale(.84)}55%{opacity:1;transform:scale(1.08)}100%{opacity:1;transform:scale(1)}}
+        .zsm-flash{animation:zsmFlash .42s ease forwards;}
+
+        #zsm-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:rgba(255,255,255,0.04);border-bottom:1px solid rgba(255,255,255,0.05);}
+        .zsm-stat{padding:5px 6px;background:rgba(4,6,12,0.92);text-align:center;}
+        .zsm-stat-lbl{font-size:6px;letter-spacing:1px;color:rgba(255,255,255,0.22);text-transform:uppercase;margin-bottom:2px;}
+        .zsm-stat-val{font-family:'Share Tech Mono',monospace;font-size:10px;color:rgba(255,255,255,0.65);}
+        .zsm-pos{color:#00ffa0!important;}.zsm-neg{color:#ff4d6d!important;}
+        #zsm-wait{padding:4px 10px;text-align:center;font-family:'Share Tech Mono',monospace;font-size:8px;letter-spacing:1px;background:rgba(255,180,0,0.06);color:rgba(255,180,0,0.75);border-bottom:1px solid rgba(255,180,0,0.09);min-height:18px;}
+
+        .zsm-section{border-top:1px solid rgba(255,255,255,0.06);}
+        .zsm-sec-hdr{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;}
+        .zsm-sec-lbl{font-size:8px;letter-spacing:2px;text-transform:uppercase;}
+        .zsm-sec-toggle{font-size:8px;color:rgba(255,255,255,0.3);cursor:pointer;padding:1px 5px;border-radius:3px;font-family:'Share Tech Mono',monospace;}
+        .zsm-sec-toggle:hover{background:rgba(255,255,255,0.05);color:rgba(0,255,180,0.7);}
+        .zsm-sec-body{padding:0 10px 10px;}
+
+        /* Telegram */
+        .zsm-tg-lbl{color:rgba(80,170,255,0.7);}
+        #zsm-tg-badge{font-family:'Share Tech Mono',monospace;font-size:8px;padding:1px 5px;border-radius:3px;}
+        .tgb-idle{color:rgba(255,255,255,0.2);}.tgb-ok{color:#00ffa0;background:rgba(0,255,160,0.1);}.tgb-err{color:#ff4d6d;background:rgba(255,77,109,0.1);}.tgb-none{color:rgba(255,160,0,0.65);}
+        #zsm-chatid{flex:1;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);border-radius:5px;color:#dde8f0;font-family:'Share Tech Mono',monospace;font-size:11px;padding:4px 8px;outline:none;}
+        #zsm-chatid:focus{border-color:rgba(80,170,255,0.45);}
+        #zsm-chatid::placeholder{color:rgba(255,255,255,0.15);}
+        .zsm-save-btn{background:rgba(0,160,255,0.1);border:1px solid rgba(0,160,255,0.28);color:rgba(0,200,255,0.82);font-size:9px;padding:4px 8px;border-radius:5px;cursor:pointer;font-family:'Share Tech Mono',monospace;white-space:nowrap;}
+        #zsm-toggle-row{display:flex;align-items:center;gap:7px;margin-top:7px;font-size:8.5px;color:rgba(255,255,255,0.3);}
+        .zsm-sw{position:relative;width:28px;height:15px;flex-shrink:0;}
+        .zsm-sw input{opacity:0;width:0;height:0;}
+        .zsm-swslide{position:absolute;inset:0;border-radius:15px;cursor:pointer;background:rgba(255,255,255,0.08);transition:background .2s;}
+        .zsm-swslide::before{content:'';position:absolute;width:9px;height:9px;left:3px;top:3px;background:rgba(255,255,255,0.45);border-radius:50%;transition:transform .2s,background .2s;}
+        .zsm-sw input:checked+.zsm-swslide{background:rgba(0,255,160,0.3);}
+        .zsm-sw input:checked+.zsm-swslide::before{transform:translateX(13px);background:#00ffa0;}
+        #zsm-test-btn{margin-left:auto;padding:2px 7px;font-size:7px;background:rgba(255,180,0,0.07);border:1px solid rgba(255,180,0,0.18);color:rgba(255,180,0,0.65);cursor:pointer;border-radius:3px;font-family:'Share Tech Mono',monospace;}
+        #zsm-test-btn:hover{background:rgba(255,180,0,0.14);color:#ffb800;}
+
+        /* Trade controls */
+        .zsm-trade-lbl{color:rgba(255,180,0,0.8);}
+        .zsm-tr{display:flex;gap:4px;margin-bottom:5px;align-items:center;}
+        .zsm-tr-label{font-size:7px;color:rgba(255,255,255,0.3);min-width:40px;}
+        .zsm-tr input,.zsm-tr select{flex:1;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);border-radius:3px;color:#dde8f0;font-family:'Share Tech Mono',monospace;font-size:9px;padding:3px 5px;outline:none;}
+        .zsm-tr input:focus,.zsm-tr select:focus{border-color:rgba(0,255,180,0.4);}
+        .zsm-tr input::placeholder{color:rgba(255,255,255,0.15);}
+
+        /* Sub-sections inside trade controls */
+        .zsm-subsec{border:1px solid rgba(255,255,255,0.07);border-radius:5px;margin-bottom:6px;}
+        .zsm-subsec-hdr{display:flex;align-items:center;justify-content:space-between;padding:5px 8px;cursor:pointer;user-select:none;background:rgba(255,255,255,0.03);border-radius:5px;}
+        .zsm-subsec-hdr:hover{background:rgba(0,255,180,0.05);}
+        .zsm-subsec-lbl{font-size:7.5px;letter-spacing:1.5px;text-transform:uppercase;color:rgba(255,255,255,0.4);font-family:'Share Tech Mono',monospace;}
+        .zsm-subsec-arr{font-size:9px;color:rgba(0,255,180,0.5);transition:transform .18s;}
+        .zsm-subsec-arr.open{transform:rotate(90deg);}
+        .zsm-subsec-body{padding:6px 6px 4px;}
+
+        /* Symbol blocks */
+        .zsm-sym-block{background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.07);border-radius:6px;padding:7px 8px;margin-bottom:6px;}
+        .zsm-sym-hdr{display:flex;align-items:center;gap:6px;margin-bottom:5px;}
+        .zsm-sym-tag{font-size:7px;font-weight:700;letter-spacing:1px;padding:2px 6px;border-radius:3px;font-family:'Share Tech Mono',monospace;}
+        .zsm-sym1-tag{background:rgba(0,180,255,0.15);color:rgba(0,180,255,0.9);}
+        .zsm-sym2-tag{background:rgba(200,100,255,0.15);color:rgba(200,100,255,0.9);}
+        .zsm-tok-row{font-size:7px;font-family:'Share Tech Mono',monospace;padding:2px 6px;border-radius:3px;background:rgba(255,255,255,0.04);color:rgba(255,255,255,0.3);margin-top:4px;}
+        .tok-ok{color:#00ffa0!important;background:rgba(0,255,160,0.06)!important;}
+        .tok-err{color:#ff4d6d!important;background:rgba(255,77,109,0.06)!important;}
+        .tok-loading{color:#ffb800!important;background:rgba(255,180,0,0.06)!important;}
+
+        /* Signal mapping */
+        .zsm-map-grid{display:grid;grid-template-columns:auto 1fr 1fr;gap:3px;align-items:center;margin-bottom:2px;}
+        .zsm-map-hdr{font-size:6.5px;letter-spacing:1px;text-transform:uppercase;color:rgba(255,255,255,0.3);text-align:center;padding:2px 0;}
+        .zsm-map-label{font-size:7.5px;color:rgba(255,255,255,0.5);font-family:'Share Tech Mono',monospace;white-space:nowrap;}
+        .zsm-map-select{background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.1);border-radius:3px;color:#dde8f0;font-family:'Share Tech Mono',monospace;font-size:8px;padding:3px 4px;outline:none;width:100%;}
+        .zsm-map-select:focus{border-color:rgba(0,255,180,0.4);}
+        .zsm-map-select.ms-buy{border-color:rgba(0,255,160,0.3);color:#00ffa0;}
+        .zsm-map-select.ms-sell{border-color:rgba(255,77,109,0.3);color:#ff4d6d;}
+        .zsm-map-select.ms-skip{color:rgba(255,255,255,0.25);}
+        .zsm-map-divider{grid-column:1/-1;height:1px;background:rgba(255,255,255,0.06);margin:2px 0;}
+        .zsm-long-sig{color:rgba(0,255,160,0.7);}.zsm-short-sig{color:rgba(255,77,109,0.7);}
+
+        /* Modes row */
+        .zsm-modes{display:flex;gap:8px;margin-bottom:7px;font-size:8px;color:rgba(255,255,255,0.4);align-items:center;}
+        .zsm-modes label{display:flex;align-items:center;gap:4px;cursor:pointer;}
+        .zsm-modes select{background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.1);border-radius:3px;color:#dde8f0;font-size:8px;padding:2px 4px;outline:none;}
+
+        /* Auto warning */
+        #zsm-auto-warn{display:none;font-size:7.5px;font-family:'Share Tech Mono',monospace;padding:4px 8px;border-radius:4px;background:rgba(255,77,0,0.12);border:1px solid rgba(255,77,0,0.25);color:rgba(255,140,0,0.9);margin-bottom:6px;line-height:1.4;}
+
+        /* Manual buttons */
+        .zsm-sym-btns{display:flex;gap:4px;margin-bottom:4px;}
+        .zsm-btn-trade{flex:1;padding:5px;font-size:9px;font-weight:700;letter-spacing:1px;border-radius:4px;cursor:pointer;font-family:'Rajdhani',sans-serif;transition:all .15s;}
+        .zsm-btn-buy{background:rgba(0,255,160,0.12);border:1px solid rgba(0,255,160,0.35);color:#00ffa0;}
+        .zsm-btn-buy:hover{background:rgba(0,255,160,0.25);}
+        .zsm-btn-sell{background:rgba(255,77,109,0.12);border:1px solid rgba(255,77,109,0.35);color:#ff4d6d;}
+        .zsm-btn-sell:hover{background:rgba(255,77,109,0.25);}
+        .zsm-btn-trade:disabled{opacity:0.3;cursor:not-allowed;}
+
+        /* Last order rows */
+        .zsm-last-row{display:flex;justify-content:space-between;align-items:center;padding:4px 7px;background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:4px;margin-bottom:3px;}
+        .zsm-last-lbl{font-size:7px;color:rgba(255,255,255,0.3);font-family:'Share Tech Mono',monospace;}
+        .zsm-last-status{font-family:'Share Tech Mono',monospace;font-weight:700;font-size:9px;padding:1px 6px;border-radius:3px;}
+        .zs-long{background:rgba(0,255,160,0.15);color:#00ffa0;}.zs-short{background:rgba(255,77,109,0.15);color:#ff4d6d;}.zs-flat{background:rgba(255,255,255,0.08);color:rgba(255,255,255,0.25);}
+        .zsm-reset-btn{background:rgba(255,100,100,0.1);border:1px solid rgba(255,100,100,0.2);color:rgba(255,130,130,0.7);cursor:pointer;font-size:7px;padding:2px 6px;border-radius:3px;font-family:'Share Tech Mono',monospace;}
+        .zsm-reset-btn:hover{background:rgba(255,77,109,0.2);color:#ff4d6d;}
+
+        /* Debug/footer */
+        #zsm-debug{display:none;padding:6px 10px;border-top:1px solid rgba(255,255,255,0.05);max-height:130px;overflow-y:auto;}
+        #zsm-debug pre{font-family:'Share Tech Mono',monospace;font-size:7px;color:rgba(0,255,180,0.85);margin:0;white-space:pre-wrap;line-height:1.6;}
+        #zsm-foot{padding:3px 12px;font-size:7.5px;color:rgba(255,255,255,0.6);font-family:'Share Tech Mono',monospace;border-top:1px solid rgba(255,255,255,0.04);display:flex;justify-content:space-between;align-items:center;}
+        #zsm-dbg-btn{font-size:7.5px;color:rgba(0,255,180,0.6);cursor:pointer;border:none;background:none;font-family:'Share Tech Mono',monospace;padding:0;}
+        #zsm-dbg-btn:hover{color:rgba(0,255,180,0.9);}
+        .zsm-pulse{display:inline-block;width:5px;height:5px;border-radius:50%;background:#00ffa0;animation:zpulse 1.7s infinite;vertical-align:middle;margin-right:5px;}
+        @keyframes zpulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(0,255,160,.5)}50%{opacity:.4;box-shadow:0 0 0 5px rgba(0,255,160,0)}}
+        .zsm-stale .zsm-pulse{background:rgba(255,160,0,.8);}
+        #zsm-stale-lbl{font-size:7px;color:rgba(255,140,0,.65);display:none;}
+    `;
+    document.head.appendChild(css);
+
+    // ── Helpers ──────────────────────────────────────────────────
+    function makeExchOpts(sel){return ['NSE','NFO','BFO','MCX'].map(e=>`<option value="${e}" ${sel===e?'selected':''}>${e}</option>`).join('');}
+    function makeActionOpts(val){return ['B','S','SKIP'].map(v=>`<option value="${v}" ${val===v?'selected':''}>${v==='B'?'BUY':v==='S'?'SELL':'SKIP'}</option>`).join('');}
+
+    // ── Panel HTML ───────────────────────────────────────────────
+    const panel=document.createElement('div');
+    panel.id=OVERLAY_ID;
+    panel.innerHTML=`
+        <div id="zsm-hdr">
+            <div id="zsm-hdr-title"><span class="zsm-pulse"></span>Z-Score</div>
+            <div id="zsm-hdr-btns">
+                <span id="zsm-ws-status" style="color:rgba(255,100,100,0.5)">WS ○</span>
+                <div id="zsm-mode-inds">
+                    <span id="zsm-badge-exec" class="zsm-mode-badge zsm-badge-paper">PAPER</span>
+                    <span id="zsm-badge-trade" class="zsm-mode-badge zsm-badge-manual">MANUAL</span>
+                </div>
+                <span id="zsm-stale-lbl">STALE</span>
+                <button class="zsm-btn" id="zsm-min">▼</button>
+                <button class="zsm-btn" id="zsm-close">✕</button>
+            </div>
+        </div>
+        <div id="zsm-body">
+            <div id="zsm-ltp-bar">
+                <div class="zsm-ltp-row" id="zsm-ltp-row-1">
+                    <span class="zsm-ltp-sym"><b>SYM1</b><span id="zsm-ltp-name-1">${SYM[0].tsym||'—'}</span></span>
+                    <span class="zsm-ltp-val" id="zsm-ltp-val-1">—</span>
+                </div>
+                <div class="zsm-ltp-row" id="zsm-ltp-row-2">
+                    <span class="zsm-ltp-sym"><b>SYM2</b><span id="zsm-ltp-name-2">${SYM[1].tsym||'—'}</span></span>
+                    <span class="zsm-ltp-val" id="zsm-ltp-val-2" style="color:rgba(200,100,255,0.9)">—</span>
+                </div>
+            </div>
+
+            <div id="zsm-status-box">
+                <div id="zsm-status-lbl">Z-SCORE STATUS</div>
+                <div id="zsm-status" class="zsm-flat">—</div>
+            </div>
+            <div id="zsm-stats">
+                <div class="zsm-stat"><div class="zsm-stat-lbl">Entry Price</div><div class="zsm-stat-val" id="zsm-entry">—</div></div>
+                <div class="zsm-stat"><div class="zsm-stat-lbl">Live PnL</div><div class="zsm-stat-val" id="zsm-pnl">—</div></div>
+                <div class="zsm-stat"><div class="zsm-stat-lbl">Logged</div><div class="zsm-stat-val" id="zsm-logged">—</div></div>
+            </div>
+            <div id="zsm-wait">—</div>
+
+            <!-- Alerts -->
+            <div class="zsm-section">
+                <div class="zsm-sec-hdr">
+                    <span class="zsm-sec-lbl zsm-tg-lbl">📨 Alerts</span>
+                    <div style="display:flex;gap:6px;align-items:center;">
+                        <span id="zsm-tg-badge" class="tgb-idle">idle</span>
+                        <span id="zsm-tg-toggle" class="zsm-sec-toggle">[+]</span>
+                    </div>
+                </div>
+                <div id="zsm-tg-body" class="zsm-sec-body" style="display:none;">
+                    <div style="display:flex;gap:5px;margin-bottom:6px;">
+                        <input id="zsm-chatid" type="text" placeholder="Telegram Chat ID" value="${chatId}"/>
+                        <button class="zsm-save-btn" id="zsm-save">Save</button>
+                    </div>
+                    <div id="zsm-toggle-row">
+                        <label class="zsm-sw"><input type="checkbox" id="zsm-tg-chk" ${tgOn?'checked':''}><span class="zsm-swslide"></span></label>
+                        <span id="zsm-tg-onoff">${tgOn?'ON':'OFF'}</span>
+                        <button id="zsm-test-btn">Test</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Trade Controls -->
+            <div class="zsm-section">
+                <div class="zsm-sec-hdr">
+                    <span class="zsm-sec-lbl zsm-trade-lbl">🎯 Trade Controls</span>
+                    <span id="zsm-trade-toggle" class="zsm-sec-toggle">[−]</span>
+                </div>
+                <div id="zsm-trade-body" class="zsm-sec-body">
+                    <!-- Credentials -->
+                    <div class="zsm-tr">
+                        <span class="zsm-tr-label">Token</span>
+                        <input id="zsm-ft-token" type="password" placeholder="jKey token" value="${ftToken}"/>
+                    </div>
+                    <div class="zsm-tr">
+                        <span class="zsm-tr-label">UID</span>
+                        <input id="zsm-ft-uid" type="text" placeholder="FT059158" value="${ftUid}"/>
+                    </div>
+
+                    <!-- SUB: Symbols & Tokens (collapsed by default) -->
+                    <div class="zsm-subsec">
+                        <div class="zsm-subsec-hdr" id="zsm-sym-hdr">
+                            <span class="zsm-subsec-lbl">📌 Symbols &amp; Tokens</span>
+                            <span class="zsm-subsec-arr" id="zsm-sym-arr">▶</span>
+                        </div>
+                        <div class="zsm-subsec-body" id="zsm-sym-body" style="display:none;">
+                            <div class="zsm-sym-block">
+                                <div class="zsm-sym-hdr">
+                                    <span class="zsm-sym-tag zsm-sym1-tag">SYM 1</span>
+                                    <span style="font-size:7px;color:rgba(255,255,255,0.3);">Call / Long side</span>
+                                </div>
+                                <div class="zsm-tr">
+                                    <span class="zsm-tr-label">Exch</span>
+                                    <select id="zsm-s1-exch">${makeExchOpts(SYM[0].exch)}</select>
+                                    <span class="zsm-tr-label" style="min-width:22px;text-align:center;">Qty</span>
+                                    <input id="zsm-s1-qty" type="text" value="${SYM[0].qty}" style="max-width:50px;"/>
+                                </div>
+                                <div class="zsm-tr">
+                                    <span class="zsm-tr-label">Symbol</span>
+                                    <input id="zsm-s1-tsym" type="text" placeholder="NIFTY…CE" value="${SYM[0].tsym}"/>
+                                </div>
+                                <div id="zsm-sym1-status" class="zsm-tok-row">not configured</div>
+                                <div class="zsm-sym-btns">
+                                    <button id="zsm-buy1" class="zsm-btn-trade zsm-btn-buy">BUY S1</button>
+                                    <button id="zsm-sell1" class="zsm-btn-trade zsm-btn-sell">SELL S1</button>
+                                </div>
+                            </div>
+                            <div class="zsm-sym-block">
+                                <div class="zsm-sym-hdr">
+                                    <span class="zsm-sym-tag zsm-sym2-tag">SYM 2</span>
+                                    <span style="font-size:7px;color:rgba(255,255,255,0.3);">Put / Short side</span>
+                                </div>
+                                <div class="zsm-tr">
+                                    <span class="zsm-tr-label">Exch</span>
+                                    <select id="zsm-s2-exch">${makeExchOpts(SYM[1].exch)}</select>
+                                    <span class="zsm-tr-label" style="min-width:22px;text-align:center;">Qty</span>
+                                    <input id="zsm-s2-qty" type="text" value="${SYM[1].qty}" style="max-width:50px;"/>
+                                </div>
+                                <div class="zsm-tr">
+                                    <span class="zsm-tr-label">Symbol</span>
+                                    <input id="zsm-s2-tsym" type="text" placeholder="NIFTY…PE" value="${SYM[1].tsym}"/>
+                                </div>
+                                <div id="zsm-sym2-status" class="zsm-tok-row">not configured</div>
+                                <div class="zsm-sym-btns">
+                                    <button id="zsm-buy2" class="zsm-btn-trade zsm-btn-buy">BUY S2</button>
+                                    <button id="zsm-sell2" class="zsm-btn-trade zsm-btn-sell">SELL S2</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- SUB: Signal Mapping (collapsed by default) -->
+                    <div class="zsm-subsec">
+                        <div class="zsm-subsec-hdr" id="zsm-map-hdr">
+                            <span class="zsm-subsec-lbl">📡 Signal Mapping</span>
+                            <span class="zsm-subsec-arr" id="zsm-map-arr">▶</span>
+                        </div>
+                        <div class="zsm-subsec-body" id="zsm-map-body" style="display:none;">
+                            <div class="zsm-map-grid">
+                                <div class="zsm-map-hdr">Event</div>
+                                <div class="zsm-map-hdr" style="color:rgba(0,180,255,0.7);">SYM1</div>
+                                <div class="zsm-map-hdr" style="color:rgba(200,100,255,0.7);">SYM2</div>
+                                <div class="zsm-map-label zsm-long-sig">▲ LONG entry</div>
+                                <select class="zsm-map-select" id="zsm-map-s1-le">${makeActionOpts(sigMap.sym1.long_entry)}</select>
+                                <select class="zsm-map-select" id="zsm-map-s2-le">${makeActionOpts(sigMap.sym2.long_entry)}</select>
+                                <div class="zsm-map-label zsm-long-sig" style="opacity:.7;">↓ LONG exit</div>
+                                <select class="zsm-map-select" id="zsm-map-s1-lx">${makeActionOpts(sigMap.sym1.long_exit)}</select>
+                                <select class="zsm-map-select" id="zsm-map-s2-lx">${makeActionOpts(sigMap.sym2.long_exit)}</select>
+                                <div class="zsm-map-divider"></div>
+                                <div class="zsm-map-label zsm-short-sig">▼ SHORT entry</div>
+                                <select class="zsm-map-select" id="zsm-map-s1-se">${makeActionOpts(sigMap.sym1.short_entry)}</select>
+                                <select class="zsm-map-select" id="zsm-map-s2-se">${makeActionOpts(sigMap.sym2.short_entry)}</select>
+                                <div class="zsm-map-label zsm-short-sig" style="opacity:.7;">↑ SHORT exit</div>
+                                <select class="zsm-map-select" id="zsm-map-s1-sx">${makeActionOpts(sigMap.sym1.short_exit)}</select>
+                                <select class="zsm-map-select" id="zsm-map-s2-sx">${makeActionOpts(sigMap.sym2.short_exit)}</select>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Mode (always visible) -->
+                    <div class="zsm-modes" style="margin-top:5px;">
+                        <label>Mode:
+                            <select id="zsm-trade-mode">
+                                <option value="Manual" ${tradeMode==='Manual'?'selected':''}>Manual</option>
+                                <option value="Auto"   ${tradeMode==='Auto'?'selected':''}>Auto</option>
+                            </select>
+                        </label>
+                        <label>Exec:
+                            <select id="zsm-exec-mode">
+                                <option value="Paper" ${execMode==='Paper'?'selected':''}>Paper</option>
+                                <option value="Real"  ${execMode==='Real'?'selected':''}>Real</option>
+                            </select>
+                        </label>
+                    </div>
+                    <div id="zsm-auto-warn">⚠ Auto blocked: open position exists.<br>Reset to FLAT before enabling Auto.</div>
+
+                    <!-- Last orders (always visible) -->
+                    <div class="zsm-last-row">
+                        <span class="zsm-last-lbl">SYM1 LAST:</span>
+                        <span id="zsm-last-s1" class="zsm-last-status zs-flat">FLAT</span>
+                        <button class="zsm-reset-btn" id="zsm-reset1">RESET</button>
+                    </div>
+                    <div class="zsm-last-row">
+                        <span class="zsm-last-lbl">SYM2 LAST:</span>
+                        <span id="zsm-last-s2" class="zsm-last-status zs-flat">FLAT</span>
+                        <button class="zsm-reset-btn" id="zsm-reset2">RESET</button>
+                    </div>
+                </div>
+            </div>
+
+            <div id="zsm-debug"><pre id="zsm-dbg-pre">—</pre></div>
+            <div id="zsm-foot">
+                <span id="zsm-snap">—</span>
+                <span id="zsm-time">—</span>
+                <button id="zsm-dbg-btn">debug</button>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(panel);
+
+    // ── Drag: pointer capture + clamp top ≥ 40px ─────────────────
+    (function(){
+        const h=document.getElementById('zsm-hdr');
+        let ox=0,oy=0;
+        const MIN_TOP=40;
+        h.addEventListener('pointerdown',e=>{
+            const r=panel.getBoundingClientRect();
+            ox=e.clientX-r.left; oy=e.clientY-r.top;
+            h.setPointerCapture(e.pointerId);
+            e.preventDefault();
+        });
+        h.addEventListener('pointermove',e=>{
+            if(!h.hasPointerCapture(e.pointerId))return;
+            const pw=panel.offsetWidth,vw=window.innerWidth,vh=window.innerHeight;
+            const nx=Math.min(Math.max(e.clientX-ox,0),vw-pw);
+            const ny=Math.min(Math.max(e.clientY-oy,MIN_TOP),vh-80);
+            panel.style.left=nx+'px'; panel.style.top=ny+'px'; panel.style.right='auto';
+        });
+        h.addEventListener('pointerup',e=>h.releasePointerCapture(e.pointerId));
+        h.addEventListener('pointercancel',e=>h.releasePointerCapture(e.pointerId));
+    })();
+
+    // ── Controls ──────────────────────────────────────────────────
+    let bVis=true;
+    document.getElementById('zsm-min').onclick=()=>{bVis=!bVis;document.getElementById('zsm-body').style.display=bVis?'':'none';document.getElementById('zsm-min').textContent=bVis?'▼':'▲';};
+    document.getElementById('zsm-close').onclick=()=>{panel.remove();disconnectWs();if(activeWorker){activeWorker.postMessage('stop');activeWorker.terminate();}};
+
+    // Telegram
+    document.getElementById('zsm-tg-toggle').onclick=function(){const b=document.getElementById('zsm-tg-body'),o=b.style.display!=='none';b.style.display=o?'none':'';this.textContent=o?'[+]':'[−]';};
+    document.getElementById('zsm-save').onclick=()=>{chatId=document.getElementById('zsm-chatid').value.trim();lsSet(LS.CHATID,chatId);setTgBadge(chatId?'idle':'none');const b=document.getElementById('zsm-save');b.textContent='✓';setTimeout(()=>b.textContent='Save',1400);};
+    document.getElementById('zsm-tg-chk').onchange=function(){tgOn=this.checked;lsSet(LS.TGON,tgOn);document.getElementById('zsm-tg-onoff').textContent=tgOn?'ON':'OFF';};
+    document.getElementById('zsm-test-btn').onclick=()=>{if(!chatId){setTgBadge('none');return;}Object.keys(sentAt).forEach(k=>delete sentAt[k]);tgSend(tgMsg('🔔','Test','Z-Score v15 ✓'));};
+
+    // Trade section toggle
+    document.getElementById('zsm-trade-toggle').onclick=function(){const b=document.getElementById('zsm-trade-body'),o=b.style.display!=='none';b.style.display=o?'none':'';this.textContent=o?'[+]':'[−]';};
+
+    // Sub-section toggles
+    function makeSubToggle(hdrId,bodyId,arrId){
+        document.getElementById(hdrId).addEventListener('click',function(){
+            const body=document.getElementById(bodyId),arr=document.getElementById(arrId);
+            const open=body.style.display!=='none';
+            body.style.display=open?'none':'';
+            arr.classList.toggle('open',!open);
+        });
+    }
+    makeSubToggle('zsm-sym-hdr','zsm-sym-body','zsm-sym-arr');
+    makeSubToggle('zsm-map-hdr','zsm-map-body','zsm-map-arr');
+
+    // Map select coloring
+    function colorMapSelect(el){el.classList.remove('ms-buy','ms-sell','ms-skip');el.classList.add(el.value==='B'?'ms-buy':el.value==='S'?'ms-sell':'ms-skip');}
+    document.querySelectorAll('.zsm-map-select').forEach(el=>{colorMapSelect(el);el.addEventListener('change',()=>{colorMapSelect(el);saveSigMap();});});
+
+    function saveSigMap(){
+        sigMap={sym1:{long_entry:document.getElementById('zsm-map-s1-le').value,long_exit:document.getElementById('zsm-map-s1-lx').value,short_entry:document.getElementById('zsm-map-s1-se').value,short_exit:document.getElementById('zsm-map-s1-sx').value},sym2:{long_entry:document.getElementById('zsm-map-s2-le').value,long_exit:document.getElementById('zsm-map-s2-lx').value,short_entry:document.getElementById('zsm-map-s2-se').value,short_exit:document.getElementById('zsm-map-s2-sx').value}};
+        lsSetJSON(LS.SIG_MAP,sigMap);
+    }
+
+    // Credentials
+    function saveCredentials(){ftToken=document.getElementById('zsm-ft-token').value.trim();ftUid=document.getElementById('zsm-ft-uid').value.trim();lsSet(LS.TOKEN,ftToken);lsSet(LS.UID,ftUid);checkWsNeeded();}
+    document.getElementById('zsm-ft-token').addEventListener('change',saveCredentials);
+    document.getElementById('zsm-ft-uid').addEventListener('change',saveCredentials);
+
+    // Symbol settings
+    function saveSymbol(i){
+        const exch=document.getElementById(`zsm-s${i+1}-exch`).value;
+        const tsym=document.getElementById(`zsm-s${i+1}-tsym`).value.trim().toUpperCase();
+        const qty=document.getElementById(`zsm-s${i+1}-qty`).value.trim();
+        document.getElementById(`zsm-s${i+1}-tsym`).value=tsym;
+        const sym=SYM[i];const changed=sym.tsym!==tsym||sym.exch!==exch;
+        sym.exch=exch;sym.tsym=tsym;sym.qty=qty;
+        if(changed){sym.scripToken=null;sym.scripTokenFor='';}
+        lsSet(i===0?LS.SYM1:LS.SYM2,tsym);lsSet(i===0?LS.SYM1_EXCH:LS.SYM2_EXCH,exch);lsSet(i===0?LS.SYM1_QTY:LS.SYM2_QTY,qty);
+        updateLtpBar();
+        if(changed&&wsConnected){const oldKeys=[...subscribedKeys].filter(k=>k.endsWith(`|${sym.tsym}`));oldKeys.forEach(k=>subscribedKeys.delete(k));if(tsym)lookupAndSubscribe(i);}
+        else if(changed&&ftToken&&ftUid)checkWsNeeded();
+    }
+    [0,1].forEach(i=>{['exch','tsym','qty'].forEach(f=>document.getElementById(`zsm-s${i+1}-${f}`).addEventListener('change',()=>saveSymbol(i)));});
+
+    function checkWsNeeded(){if(ftToken&&ftUid&&(SYM[0].tsym||SYM[1].tsym))reconnectWs();else disconnectWs();}
+
+    // Mode changes
+    document.getElementById('zsm-trade-mode').addEventListener('change',function(){tradeMode=this.value;lsSet(LS.TRADE_MODE,tradeMode);updateModeIndicator();checkAutoWarn();});
+    document.getElementById('zsm-exec-mode').addEventListener('change',function(){execMode=this.value;lsSet(LS.EXEC_MODE,execMode);updateModeIndicator();});
+
+    function updateModeIndicator(){
+        const eb=document.getElementById('zsm-badge-exec');
+        if(eb){eb.textContent=execMode.toUpperCase();eb.className='zsm-mode-badge '+(execMode==='Real'?'zsm-badge-real':'zsm-badge-paper');}
+        const tb=document.getElementById('zsm-badge-trade');
+        if(tb){tb.textContent=tradeMode.toUpperCase();tb.className='zsm-mode-badge '+(tradeMode==='Auto'?'zsm-badge-auto':'zsm-badge-manual');}
+    }
+
+    function checkAutoWarn(){
+        if(tradeMode!=='Auto'){document.getElementById('zsm-auto-warn').style.display='none';return;}
+        const hasOpen=lastOrders.some(o=>o.status!=='FLAT');
+        if(hasOpen){document.getElementById('zsm-auto-warn').style.display='block';document.getElementById('zsm-trade-mode').value='Manual';tradeMode='Manual';lsSet(LS.TRADE_MODE,'Manual');updateModeIndicator();tgSend(tgMsg('⚠️','Auto Blocked','Open position exists — reset to FLAT first'));}
+        else document.getElementById('zsm-auto-warn').style.display='none';
+    }
+
+    // Manual buttons
+    document.getElementById('zsm-buy1').onclick=()=>fireSym(0,'B','Manual BUY');
+    document.getElementById('zsm-sell1').onclick=()=>fireSym(0,'S','Manual SELL');
+    document.getElementById('zsm-buy2').onclick=()=>fireSym(1,'B','Manual BUY');
+    document.getElementById('zsm-sell2').onclick=()=>fireSym(1,'S','Manual SELL');
+
+    function updateManualBtnState(){
+        const lo1=lastOrders[0],lo2=lastOrders[1];
+        document.getElementById('zsm-buy1').disabled=lo1.status==='LONG';
+        document.getElementById('zsm-buy2').disabled=lo2.status==='LONG';
+    }
+
+    function renderLastOrders(){
+        [0,1].forEach(i=>{const lo=lastOrders[i];const el=document.getElementById(`zsm-last-s${i+1}`);el.textContent=lo.status;el.className=`zsm-last-status zs-${lo.status.toLowerCase()}`;});
+        checkAutoWarn();updateManualBtnState();
+    }
+
+    document.getElementById('zsm-reset1').onclick=()=>{lastOrders[0]={status:'FLAT',trantype:null};saveLastOrder(0);renderLastOrders();tgSend(tgMsg('⚪','SYM1 Reset','Cleared to FLAT'));};
+    document.getElementById('zsm-reset2').onclick=()=>{lastOrders[1]={status:'FLAT',trantype:null};saveLastOrder(1);renderLastOrders();tgSend(tgMsg('⚪','SYM2 Reset','Cleared to FLAT'));};
+
+    function updateLtpBar(){
+        document.getElementById('zsm-ltp-name-1').textContent=SYM[0].tsym||'—';
+        document.getElementById('zsm-ltp-name-2').textContent=SYM[1].tsym||'—';
+        const bar=document.getElementById('zsm-ltp-bar');
+        bar.style.display=(SYM[0].tsym||SYM[1].tsym)?'block':'none';
+        document.getElementById('zsm-ltp-row-1').style.display=SYM[0].tsym?'flex':'none';
+        document.getElementById('zsm-ltp-row-2').style.display=SYM[1].tsym?'flex':'none';
+    }
+
+    function render(){
+        const sel=document.getElementById('zsm-status');
+        sel.textContent=S.status;sel.className=S.status==='LONG'?'zsm-long':S.status==='SHORT'?'zsm-short':'zsm-flat';
+        document.getElementById('zsm-entry').textContent=S.entry;
+        const pel=document.getElementById('zsm-pnl'),pn=parseFloat(S.pnl);
+        if(!isNaN(pn)){pel.textContent=(pn>=0?'+':'')+pn.toFixed(2);pel.className='zsm-stat-val '+(pn>=0?'zsm-pos':'zsm-neg');}
+        else{pel.textContent=S.pnl;pel.className='zsm-stat-val';}
+        document.getElementById('zsm-logged').textContent=S.logged;
+        document.getElementById('zsm-wait').textContent=S.wait||'—';
+    }
+
+    let lastSeen=Date.now(),staleShown=false;
+    function checkStale(has){if(has)lastSeen=Date.now();const s=Date.now()-lastSeen>12000;if(s&&!staleShown){staleShown=true;document.getElementById('zsm-stale-lbl').style.display='inline';panel.classList.add('zsm-stale');}else if(!s&&staleShown){staleShown=false;document.getElementById('zsm-stale-lbl').style.display='none';panel.classList.remove('zsm-stale');}}
+
+    let tgTimer=null,dbgOn=false;
+    function setTgBadge(s){const el=document.getElementById('zsm-tg-badge');if(!el)return;const m={idle:'idle',ok:'✓ sent',err:'✗ fail',none:'no chat id'};el.textContent=m[s]||s;el.className=`tgb-${s==='ok'?'ok':s==='err'?'err':s==='none'?'none':'idle'}`;if(tgTimer)clearTimeout(tgTimer);if(s==='ok'||s==='err')tgTimer=setTimeout(()=>setTgBadge('idle'),4000);}
+    function flashBig(){const el=document.getElementById('zsm-status');el.classList.remove('zsm-flash');void el.offsetWidth;el.classList.add('zsm-flash');setTimeout(()=>el.classList.remove('zsm-flash'),500);}
+    document.getElementById('zsm-dbg-btn').onclick=()=>{dbgOn=!dbgOn;document.getElementById('zsm-debug').style.display=dbgOn?'block':'none';};
+
+    let loopN=0;
+    function pollTick(){
+        loopN++;
+        const hasLabel=!!labelMap['Z-SCORE STATUS'];
+        checkStale(hasLabel);
+        if(hasLabel){const p=parse();if(merge(p))render();}
+        if(loopN%5===0){document.getElementById('zsm-snap').textContent=`labels:${Object.keys(labelMap).length}`;document.getElementById('zsm-time').textContent=new Date().toLocaleTimeString('en-IN',{hour12:false});}
+        if(dbgOn&&loopN%3===0){const now=Date.now(),lines=[];lines.push(`WS:${wsConnected?'OK':'off'} S:${S.status} Mode:${tradeMode}/${execMode}`);lines.push(`S1:${SYM[0].tsym||'-'} ltp=${SYM[0].ltp||'-'} pos=${lastOrders[0].status}`);lines.push(`S2:${SYM[1].tsym||'-'} ltp=${SYM[1].ltp||'-'} pos=${lastOrders[1].status}`);lines.push(`subs:[${[...subscribedKeys].join(',')}]`);lines.push('---canvas---');for(let i=1;i<=20;i++){const s=ring[(rHead-i+RING_SZ)%RING_SZ];if(!s||!s.t)continue;lines.push(`${((now-s.ms)/1000).toFixed(2)}s "${s.t}"`);}document.getElementById('zsm-dbg-pre').textContent=lines.join('\n');}
+    }
+
+    let activeWorker=null;
+    try{const code=`var iv=setInterval(function(){postMessage(1);},200);onmessage=function(e){if(e.data==='stop')clearInterval(iv);};`;activeWorker=new Worker(URL.createObjectURL(new Blob([code],{type:'application/javascript'})));activeWorker.onmessage=()=>pollTick();activeWorker.onerror=()=>setInterval(pollTick,200);}catch(e){setInterval(pollTick,200);}
+
+    document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){for(let i=0;i<10;i++)setTimeout(pollTick,i*50);requestAnimationFrame(rafHB);}});
+    let rafLast=0;
+    function rafHB(ts){if(document.visibilityState!=='visible')return;if(ts-rafLast>=200){rafLast=ts;pollTick();}requestAnimationFrame(rafHB);}
+    requestAnimationFrame(rafHB);
+    try{if(typeof SharedArrayBuffer!=='undefined'){const sab=new SharedArrayBuffer(4);const w=new Worker(URL.createObjectURL(new Blob([`var sab=null;onmessage=function(e){sab=e.data;ping();};function ping(){if(!sab)return;Atomics.waitAsync(new Int32Array(sab),0,0,3000).value.then(ping);}`],{type:'application/javascript'})));w.postMessage(sab);}}catch(e){}
+
+    // Init
+    updateModeIndicator();updateLtpBar();renderLastOrders();setTgBadge(chatId?'idle':'none');
+    if(ftToken&&ftUid&&(SYM[0].tsym||SYM[1].tsym))setTimeout(connectWs,800);
+    console.log('[ZS Monitor v15] Clean rebuild');
+})();
